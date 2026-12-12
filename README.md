@@ -16,8 +16,8 @@ Tested with Python 3.11 and PyTorch 2.9.1 / CUDA 12.6. An NVIDIA GPU is recommen
 
 ## Dataset and trained models
 
-- Dataset on Hugging Face: <!-- TODO: dataset URL -->
-- Trained models on Hugging Face: <!-- TODO: model URL -->
+- Dataset on Hugging Face: https://huggingface.co/datasets/AhiruNeko/Wikimedia-Hong-Kong-skylines/tree/main
+- Trained models on Hugging Face: https://huggingface.co/AhiruNeko/COMP3057-Patch-Reconstruction/tree/main
 
 Download `wikimedia.tar.gz` to the project root and extract it:
 
