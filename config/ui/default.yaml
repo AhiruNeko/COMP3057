@@ -9,14 +9,14 @@ app:
 runtime:
   device: auto
   cpu_threads: 4
-  seed: 968861758
+  seed: 42
   random_seed: false
 visualization:
   image_display_size: 384
   patch_display_size: 256
 mask:
-  x: 94
-  y: 35
+  x: 0
+  y: 0
   size: 32
   display_color:
   - 128
@@ -37,25 +37,25 @@ methods:
   basic:
     label: Model (basic)
     kind: model
-    checkpoint: null
+    checkpoint: null  # Required for model inference
     use_transformer: false
     use_film: false
   module1:
     label: Model + Module 1 (Transformer)
     kind: model
-    checkpoint: null
+    checkpoint: null  # Required for model inference
     use_transformer: true
     use_film: false
   module2:
     label: Model + Module 2 (FiLM)
     kind: model
-    checkpoint: null
+    checkpoint: null  # Required for model inference
     use_transformer: false
     use_film: true
   both:
     label: Model + Modules 1 and 2
     kind: model
-    checkpoint: outputs/train/transformer_film/20261120_022102_761532/best.pt
+    checkpoint: null  # Required for model inference
     use_transformer: true
     use_film: true
 output:

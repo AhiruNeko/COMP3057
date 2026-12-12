@@ -1,10 +1,3 @@
-"""Conditional pixel-space Flow Matching and a non-neural inpainting baseline.
-
-All images use floating-point BCHW RGB tensors (normally in [0, 1]); masks use
-[B, 1, H, W], with 1=missing and 0=observed. The condition image fills holes
-with -1. Flow states instead contain Gaussian noise/interpolated RGB in holes.
-No pretrained weights or external Flow Matching library are required.
-"""
 import math
 from typing import Optional
 
@@ -33,17 +26,12 @@ def _prepare_mask(image: Tensor, mask: Tensor) -> Tensor:
 
 
 def make_masked_image(image: Tensor, mask: Tensor, fill_value: float = -1.0) -> Tensor:
-    """Replace missing RGB with a constant; never change observed pixels."""
     mask = _prepare_mask(image, mask)
     return torch.where(mask.bool(), torch.full_like(image, fill_value), image)
 
 
 def square_mask(image: Tensor, x: int, y: int, size: int) -> Tensor:
-    """Make the same user-specified square for every BCHW image in a batch.
-
-    ``x`` is the left column, ``y`` is the top row; the square must fit entirely
-    inside the image. Make separate masks and concatenate for different squares.
-    """
+    """Input: RGB batch [B,3,H,W], left column x, top row y and side length. Output: binary mask [B,1,H,W], with 1 missing."""
     if image.ndim != 4 or image.shape[1] != 3:
         raise ValueError("image must have shape [B, 3, H, W]")
     if any(not isinstance(v, int) or isinstance(v, bool) for v in (x, y, size)):
@@ -61,7 +49,7 @@ def _norm(channels: int) -> nn.GroupNorm:
 
 
 def _pool_context(features: Tensor, target_size) -> Tensor:
-    """Adaptive-average semantics without nondeterministic CUDA backward."""
+    """Input: feature map [B,C,H,W] and target spatial size. Output: adaptive-average features with deterministic backward."""
     height, width = features.shape[-2:]
     out_h, out_w = target_size
     if (height, width) == (out_h, out_w):
@@ -78,6 +66,7 @@ def _pool_context(features: Tensor, target_size) -> Tensor:
 
 
 class _TimeEmbedding(nn.Module):
+    """Input: times [B]. Output: sinusoidal-plus-MLP embeddings [B,dimension]."""
     def __init__(self, dimension: int):
         super().__init__()
         self.dimension = dimension
@@ -98,7 +87,7 @@ class _TimeEmbedding(nn.Module):
 
 
 class _ConditionedBlock(nn.Module):
-    """Same visual conditioning location for additive and FiLM variants."""
+    """Input: hidden map, time embedding and context vector. Output: residual features with additive or FiLM conditioning."""
     def __init__(self, in_channels: int, out_channels: int, time_dim: int,
                  context_dim: int, use_film: bool):
         super().__init__()
@@ -126,19 +115,7 @@ class _ConditionedBlock(nn.Module):
 
 
 class UNetFlowMatching(nn.Module):
-    """A conditional U-Net with independent module-1/module-2 constructor flags.
-
-    ``use_transformer=False, use_film=False`` is the basic system. Enable either
-    or both flags for the other ablations; train each variant separately.
-    ``forward(x_t, t, masked_image, mask)`` predicts velocity [B,3,H,W].
-    ``flow_matching_loss(image, mask)`` creates its own masked conditions.
-    ``sample(masked_image, mask)`` returns only the composited reconstructed RGB.
-
-    The context CNN has three stride-2 layers. A maximum context grid bounds
-    attention cost; Transformer and basic pooling see the same grid. All
-    variants share U-Net topology, visual injection sites and time embedding.
-    Module flags are constructor choices, not trained-weight-compatible toggles.
-    """
+    """Input: RGB states, observed images, binary masks and times. Output: velocity fields, training loss or reconstructed RGB through its methods."""
     def __init__(self, base_channels: int = 32, context_dim: int = 128,
                  time_dim: int = 128, use_transformer: bool = False,
                  use_film: bool = False, transformer_heads: int = 4,
@@ -180,20 +157,17 @@ class UNetFlowMatching(nn.Module):
                               time_dim, context_dim, use_film)
             for i in (2, 1, 0)
         ])
-        # Velocity is unbounded: no sigmoid/tanh on the output.
         self.output_projection = nn.Conv2d(channels[0], 3, 3, padding=1)
 
     def normalize_image(self, image: Tensor) -> Tensor:
-        """Map display RGB [0,1] to model RGB [-1,1]."""
         return image * 2 - 1
 
     def denormalize_image(self, image: Tensor) -> Tensor:
-        """Map model RGB [-1,1] back to display RGB [0,1]; no clipping."""
         return (image + 1) / 2
 
     def _encode_context(self, masked_image: Tensor, mask: Tensor) -> Tensor:
-        # Sanitizing again prevents accidental ground-truth leakage if callers
-        # provide a clean photograph to forward/sample instead of a masked one.
+
+
         observed = torch.where(mask.bool(), torch.full_like(masked_image, self.mask_fill_value), masked_image)
         features = self.context_cnn(torch.cat((observed, mask), dim=1))
         target_size = tuple(min(size, self.max_context_grid) for size in features.shape[-2:])
@@ -203,7 +177,7 @@ class UNetFlowMatching(nn.Module):
         return self.context_encoder(features.mean(dim=(2, 3)))
 
     def encode_context(self, masked_image: Tensor, mask: Tensor) -> Tensor:
-        """Encode fixed observed context; sampling reuses it at every step."""
+        """Input: observed RGB [B,3,H,W] and mask [B,1,H,W]. Output: fixed context vectors [B,context_dim]."""
         mask = _prepare_mask(masked_image, mask)
         return self._encode_context(masked_image, mask)
 
@@ -236,6 +210,7 @@ class UNetFlowMatching(nn.Module):
 
     def forward(self, x_t: Tensor, t, masked_image: Tensor, mask: Tensor,
                 context: Optional[Tensor] = None) -> Tensor:
+        """Input: state x_t, time, observed RGB, mask and optional context. Output: velocity [B,3,H,W], zero outside the mask."""
         mask = _prepare_mask(masked_image, mask)
         if x_t.shape != masked_image.shape or x_t.device != masked_image.device or not x_t.is_floating_point():
             raise ValueError("x_t must match masked_image shape/device and be floating point")
@@ -250,13 +225,7 @@ class UNetFlowMatching(nn.Module):
     def flow_matching_loss(self, image: Tensor, mask: Tensor, *, t=None,
                            noise: Optional[Tensor] = None,
                            generator: Optional[torch.Generator] = None) -> Tensor:
-        """Masked velocity MSE on x_t=(1-t)*noise+t*target within each hole.
-
-        Each image's loss is divided by its own masked RGB count, then batch
-        averaged, so larger holes do not automatically dominate. Every training
-        sample must contain a nonempty mask. This is a training objective, not
-        the final reconstruction MAE evaluation metric.
-        """
+        """Input: target RGB [-1,1], mask and optional time/noise. Output: batch-mean masked velocity MSE against target minus noise."""
         mask = _prepare_mask(image, mask)
         counts = mask.sum(dim=(1, 2, 3)) * image.shape[1]
         if torch.any(counts == 0):
@@ -280,15 +249,8 @@ class UNetFlowMatching(nn.Module):
                noise: Optional[Tensor] = None,
                generator: Optional[torch.Generator] = None, clamp: bool = True,
                step_callback=None) -> Tensor:
-        """Integrate t=0 -> 1 with Euler; observed pixels stay exact.
-
-        Euler uses one velocity evaluation per step. A fixed
-        noise tensor or device-matched Generator makes comparisons reproducible.
-        Context is computed once with dropout disabled. Only final missing RGB
-        is clamped to [-1,1]; intermediate states and velocities are not clamped.
-        Optional step_callback(step, state) receives isolated tensor snapshots
-        at step 0 and after every integration step, without altering sampling.
-        """
+        """Input: observed RGB [-1,1], mask, Euler steps and optional noise/generator/callback. Output: reconstructed RGB with observed pixels preserved.
+        Euler integrates noise to content; the callback receives (step, state), and clamp applies only to final missing pixels."""
         mask = _prepare_mask(masked_image, mask)
         if not isinstance(num_steps, int) or isinstance(num_steps, bool) or num_steps <= 0:
             raise ValueError("num_steps must be a positive integer")
@@ -322,33 +284,15 @@ class UNetFlowMatching(nn.Module):
 
 
 class NeighborInterpolationBaseline(nn.Module):
-    """Non-trainable nearest-observed-neighbour interpolation baseline.
-
-    Call ``baseline(masked_image, mask)`` with RGB [B,3,H,W] and a binary
-    [B,1,H,W] mask (1=missing). Copy the RGB of the nearest visible pixel using
-    Euclidean spatial distance. Ties choose the smallest row-major pixel index.
-    There are no parameters, iterations or random choices. Computation follows
-    the inputs' device; train/eval mode does not change the result.
-    """
+    """Input: observed RGB [B,3,H,W] and binary mask [B,1,H,W]. Output: nearest-visible-pixel reconstruction with observed pixels preserved."""
     def forward(self, masked_image: Tensor, mask: Tensor) -> Tensor:
         return interpolate_patch(masked_image, mask)
 
 
 @torch.no_grad()
 def interpolate_patch(masked_image: Tensor, mask: Tensor) -> Tensor:
-    """Copy each missing RGB pixel from the closest original observed pixel.
-
-    Distances are squared Euclidean distances on integer pixel coordinates;
-    exact ties use the smallest row-major index (top-to-bottom, left-to-right).
-    Only visible pixels bordering a hole need to be searched: a closest visible
-    pixel must have a masked four-neighbour, otherwise a step toward the query
-    would be a closer visible pixel. This optimization does not change nearest
-    neighbour results, including irregular/edge masks. Distances are chunked
-    to bound temporary memory. No generated pixel becomes a source for another.
-
-    Returns BCHW RGB with unchanged dtype/device and exact observed pixels.
-    A completely covered image has no possible source and is rejected.
-    """
+    """Input: observed RGB [B,3,H,W] and binary mask [B,1,H,W]. Output: RGB filled from nearest original visible pixels.
+    Euclidean-distance ties select the smallest row-major source index."""
     mask = _prepare_mask(masked_image, mask)
     if not mask.bool().any():
         return masked_image.clone()

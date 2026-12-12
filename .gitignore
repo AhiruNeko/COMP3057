@@ -3,3 +3,5 @@ scripts/
 .idea/
 outputs/
 __pycache__/
+config/**/local.yaml
+visualizations/

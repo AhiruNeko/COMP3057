@@ -1,15 +1,13 @@
-# Paths are relative to the project root, not the current working directory.
-# Data settings live only in config/data/default.yaml (shared with eval).
 seed: 42
-device: auto  # auto, cpu, cuda, cuda:0
+device: auto
 cpu_threads: 4
 
 model:
   base_channels: 96
   context_dim: 256
   time_dim: 256
-  use_transformer: true  # Module 1
-  use_film: true         # Module 2
+  use_transformer: false # module 1: Transformer-based context encoder
+  use_film: false        # module 2: FiLM conditioning
   transformer_heads: 8
   transformer_layers: 4
   transformer_dropout: 0.1
@@ -19,19 +17,18 @@ model:
 training:
   epochs: 100
   batch_size: 16
-  masks_per_image: 20  # total masks per photograph in train and validation; validation masks stay fixed
-  num_workers: 3
+  masks_per_image: 20  # Train and validation
+  num_workers: 0
   learning_rate: 0.00005
 
 validation:
   batch_size: 32
-  mse_every: 1  # also measure on first and final epochs
+  mse_every: 1  # Epoch interval; first and last always included
   sampling_steps: 16
   preview_images: 4
 
 output:
   root: outputs/train
-  name: null  # inferred from module flags
+  name: null  # Inferred from module flags
   progress: true
   tensorboard: false
-

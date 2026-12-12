@@ -1,4 +1,3 @@
-"""General-purpose plotting utilities; no training/model dependency."""
 from collections.abc import Mapping
 from functools import wraps
 import inspect
@@ -10,7 +9,6 @@ __all__ = ["line_plot", "save_image_rows"]
 
 
 def save_image_rows(rows, output_path):
-    """Save comparison rows with unequal image sizes without stretching them."""
     from PIL import Image
     from torchvision.transforms.functional import to_pil_image
     from torchvision.utils import make_grid
@@ -31,10 +29,9 @@ def save_image_rows(rows, output_path):
 
 
 def _values(value: Any, name: str) -> list:
-    """Copy a finite column without consuming iterators in the returned result."""
     if isinstance(value, (str, bytes, Mapping)):
         raise TypeError(f"{name} must be a sequence of values")
-    # Supports NumPy and detached CPU/CUDA tensors without importing either.
+
     if callable(getattr(value, "detach", None)):
         value = value.detach().cpu()
     if callable(getattr(value, "tolist", None)):
@@ -49,7 +46,7 @@ def _values(value: Any, name: str) -> list:
 
 
 def _plot_data(data: Any, x: Optional[str], y: Optional[Sequence[str]]):
-    """Normalize column mappings, row records or one numeric sequence."""
+    """Input: column mapping, row records or numeric sequence and optional axis keys. Output: x values and named numeric curves."""
     if isinstance(data, Mapping):
         columns = data
     else:
@@ -118,43 +115,7 @@ def line_plot(
     dpi: int = 150,
     show: bool = False,
 ) -> Callable:
-    """Plot a synchronous function's returned data, then return it unchanged.
-
-    ``output_path`` specifies the figure filename (e.g. PNG, PDF or SVG). Parent
-    folders are created as needed; repeated calls replace the same figure.
-    Plotting happens after successful function completion, not live updates.
-
-    Supported data:
-      * Column mapping: ``{'time': [...], 'temperature': [...], ...}``.
-      * Row records: ``[{'time': 0, 'temperature': 20}, ...]``.
-      * One numeric sequence: ``[3, 2, 1]``; x defaults to zero-based indices.
-
-    Use ``x``/``y`` for column names. Without ``y``, all columns except ``x``
-    become curves. ``data_getter(result)`` selects nested history/tuple elements
-    or converts custom results to one of the supported formats. It never
-    replaces the function's original returned object. NumPy/tensor columns are
-    copied for plotting; None/NaN y values create gaps by default. Set
-    skip_missing=True to connect each curve's finite observations independently.
-    Named x values can be
-    numbers, dates or categories supported by Matplotlib.
-
-    Matplotlib is imported lazily. No backend/global style is changed. For a
-    headless server use MPLBACKEND=Agg; figures are closed even on save errors.
-
-    Example::
-
-        @line_plot('plots/weather.png', x='hour', y=['temperature', 'humidity'])
-        def measure():
-            return {'hour': [1, 2, 3], 'temperature': [20, 21, 19],
-                    'humidity': [60, 58, 65]}
-
-        @line_plot('plots/loss.png', x='epoch', y=['loss', 'val_loss'],
-                   data_getter=lambda result: result['history'])
-        def train():
-            # Accumulate ordinary lists during training, then return them.
-            return {'history': {'epoch': [1, 2], 'loss': [0.8, 0.6],
-                                'val_loss': [0.9, 0.7]}, 'model': ...}
-    """
+    """Input: output path, axis keys, styling and optional result-to-data callable. Output: a decorator that saves a line plot and preserves the wrapped return value."""
     path = Path(output_path)
     if not path.suffix:
         raise ValueError("output_path must include a figure extension such as .png")

@@ -1,4 +1,3 @@
-"""Seed all numerical RNGs used by training and standalone evaluation."""
 import os
 import random
 
@@ -7,9 +6,10 @@ import torch
 
 
 def seed_everything(seed):
+    """Input: integer seed. Output: None; seeds numerical RNGs and enables deterministic execution."""
     if not isinstance(seed, int) or isinstance(seed, bool) or not 0 <= seed < 2**32:
         raise ValueError('seed must be an integer in [0, 2**32)')
-    # Must precede the first CUDA matrix multiplication in this process.
+
     os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
     random.seed(seed)
     np.random.seed(seed)
@@ -22,7 +22,6 @@ def seed_everything(seed):
 
 
 def seed_worker(worker_id):
-    """DataLoader supplies a deterministic torch seed from its own generator."""
     worker_seed = torch.initial_seed() % 2**32
     random.seed(worker_seed)
     np.random.seed(worker_seed)

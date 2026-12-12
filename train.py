@@ -1,12 +1,3 @@
-"""Config-driven training for all four conditional U-Net FM ablations.
-
-Usage: python train.py --config config/train/default.yaml
-       python train.py --use-transformer false --use-film true
-       python train.py --set training.epochs=100 training.learning_rate=5e-5
-Training settings and shared data settings use separate YAML/JSON files.
-Test images are never evaluated
-here. Return value includes history; plots use the generic utils.line_plot.
-"""
 import argparse
 import copy
 import csv
@@ -21,7 +12,7 @@ import yaml
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from data import (DEFAULT_DATA_CONFIG, build_dataset, collate_patches, fixed_noise_time,
+from data import (DEFAULT_DATA_CONFIG, apply_overrides, build_dataset, collate_patches, fixed_noise_time,
                   load_data_config, prepare_splits, read_config, resolve_path,
                   validate_data_config)
 from model import NeighborInterpolationBaseline, UNetFlowMatching, make_masked_image
@@ -30,7 +21,6 @@ from utils import line_plot, save_image_rows
 
 
 def load_config(config_path):
-    """Load data only from YAML/JSON; never import or execute config code."""
     config = read_config(config_path)
     validate_config(config)
     return config
@@ -62,6 +52,7 @@ def _write_json(path, value):
 
 @torch.no_grad()
 def validate(model, loader, config, data_config, device, measure_mse=False):
+    """Input: model, validation loader, settings, device and MSE flag. Output: loss/MSE metrics and preview tensors."""
     model.eval()
     total_loss, count = 0.0, 0
     errors = {size: [] for size in data_config['mask_sizes']}
@@ -73,8 +64,8 @@ def validate(model, loader, config, data_config, device, measure_mse=False):
         noise, times = fixed_noise_time(batch, data_config['seed'] + 50000, device)
         model_images = model.normalize_image(images)
         loss = model.flow_matching_loss(model_images, masks, noise=noise, t=times)
-        # Evaluate the deterministic baseline every epoch, even without model sampling.
-        # Only the real rectangle can supply neighbouring pixels, never batch padding.
+
+
         for i, size in enumerate(batch['mask_size'].tolist()):
             height, width = int(batch['height'][i]), int(batch['width'][i])
             target = model_images[i:i + 1, :, :height, :width]
@@ -101,7 +92,7 @@ def validate(model, loader, config, data_config, device, measure_mse=False):
             for i in range(len(images)):
                 if len(previews) >= config['validation']['preview_images']:
                     break
-                # Inverse mapping is for visualization only, never the metric.
+
                 visible = torch.where(masks[i].bool(), 0.5, images[i])
                 display_prediction = torch.where(masks[i].bool(), model.denormalize_image(predicted[i]), images[i])
                 height, width = int(batch['height'][i]), int(batch['width'][i])
@@ -116,7 +107,7 @@ def validate(model, loader, config, data_config, device, measure_mse=False):
         for size, values in errors.items():
             if values:
                 metrics[f'val_mse_{size}'] = sum(values) / len(values)
-        # Equal weight per represented mask size; tiny validation sets may omit a size.
+
         measured_sizes = [s for s, values in errors.items() if values]
         metrics['val_mse'] = sum(metrics[f'val_mse_{s}'] for s in measured_sizes) / len(measured_sizes)
     return metrics, previews
@@ -130,8 +121,8 @@ def _save_history(run_dir, history):
         writer.writerow(history)
         writer.writerows(zip(*history.values()))
     temporary.replace(run_dir / 'history.csv')
-    # Reuse the generic decorator each epoch: output updates without waiting
-    # for the entire training function to return. No training logic in utils.
+
+
     line_plot(run_dir / 'loss.png', x='epoch', y=['train_loss', 'val_loss'],
               title='Masked Flow Matching loss', xlabel='Epoch', ylabel='Velocity MSE')(
         lambda: history)()
@@ -139,7 +130,6 @@ def _save_history(run_dir, history):
 
 
 def _plot_mse(run_dir, history):
-    """Connect measured epochs only; retain missing values in saved history."""
     mse_keys = [key for key in history if key.startswith(('val_mse_', 'val_baseline_mse_'))]
     measured = [index for index in range(len(history['epoch']))
                 if any(history[key][index] is not None for key in mse_keys)]
@@ -160,7 +150,9 @@ def _save_weights(path, payload):
 
 
 def train(config, data_config=None):
-    """Train one configured variant; return run directory and recorded history."""
+    """Input: training settings and optional shared data settings. Output: run directory, history, best epoch and best validation MSE."""
+
+    # Validate configuration and initialize the runtime.
     config = copy.deepcopy(config)
     data_config = copy.deepcopy(data_config) if data_config is not None else load_data_config()
     validate_config(config)
@@ -172,6 +164,8 @@ def train(config, data_config=None):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu') if requested == 'auto' else torch.device(requested)
     if device.type == 'cuda' and not torch.cuda.is_available():
         raise RuntimeError('CUDA requested but unavailable')
+
+    # Prepare data splits and loaders.
     split = prepare_splits(data_config)
     data, training = data_config, config['training']
     training_data = build_dataset(data, 'train', splits=split, training_seed=seed,
@@ -188,6 +182,8 @@ def train(config, data_config=None):
     val_loader = DataLoader(validation_data, batch_size=config['validation']['batch_size'], shuffle=False,
                             num_workers=training['num_workers'], pin_memory=device.type == 'cuda',
                             generator=val_generator, worker_init_fn=seed_worker, collate_fn=collate_patches)
+
+    # Initialize the model, optimizer and training history.
     model = UNetFlowMatching(**config['model']).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=training['learning_rate'])
     keys = ['epoch', 'train_loss', 'val_loss', 'val_mse',
@@ -195,6 +191,8 @@ def train(config, data_config=None):
             *[f'val_baseline_mse_{s}' for s in data['mask_sizes']], 'learning_rate', 'seconds']
     history = {key: [] for key in keys}
     best, best_epoch = float('inf'), 0
+
+    # Create the output directory and logging.
     output_root = resolve_path(config['output']['root'])
     variant = ('transformer' if config['model']['use_transformer'] else 'basic') + ('_film' if config['model']['use_film'] else '')
     name = config['output']['name'] or variant
@@ -225,6 +223,8 @@ def train(config, data_config=None):
                     training['masks_per_image'], len(training_data))
         logger.info('Validation masks per image=%d | fixed masked samples=%d',
                     training['masks_per_image'], len(validation_data))
+
+        # Run the training epochs.
         for epoch in range(1, training['epochs'] + 1):
             begin = time.perf_counter()
             model.train()
@@ -243,6 +243,8 @@ def train(config, data_config=None):
                 total += loss.item() * len(image)
                 count += len(image)
                 batches.set_postfix(loss=f'{loss.item():.5f}')
+
+            # Validate the model and record epoch metrics.
             measure_mse = epoch == 1 or epoch == training['epochs'] or epoch % config['validation']['mse_every'] == 0
             metrics, previews = validate(model, val_loader, config, data, device, measure_mse)
             metrics.update(epoch=epoch, train_loss=total / count, learning_rate=learning_rate,
@@ -252,6 +254,8 @@ def train(config, data_config=None):
             improved = measure_mse and metrics['val_mse'] < best
             if improved:
                 best, best_epoch = metrics['val_mse'], epoch
+
+            # Save checkpoints, curves and previews.
             payload = {'epoch': epoch, 'model': model.state_dict(),
                        'config': config, 'data_config': data,
                        'best_mse': best, 'best_epoch': best_epoch}
@@ -272,44 +276,14 @@ def train(config, data_config=None):
                         epoch, metrics['train_loss'], metrics['val_loss'], learning_rate, metrics['seconds'], mse_message)
         logger.info('Finished: best validation MSE=%.6f at epoch %d; test set not evaluated', best, best_epoch)
         return {'run_dir': str(run_dir), 'history': history, 'best_epoch': best_epoch, 'best_mse': best}
+
+    # Close logging resources.
     finally:
         if writer:
             writer.close()
         for handler in (file_handler, console):
             logger.removeHandler(handler)
             handler.close()
-
-
-def apply_overrides(config, overrides):
-    """Return a copied config with existing dotted keys replaced by YAML values."""
-    config = copy.deepcopy(config)
-    for override in overrides:
-        key, separator, raw = override.partition('=')
-        if not separator or not key or not raw.strip():
-            raise ValueError(f'Expected KEY=VALUE, got {override!r}')
-        parts = key.split('.')
-        target = config
-        for part in parts[:-1]:
-            if not isinstance(target, dict) or part not in target:
-                raise ValueError(f'Unknown configuration key: {key}')
-            target = target[part]
-        if not isinstance(target, dict) or parts[-1] not in target:
-            raise ValueError(f'Unknown configuration key: {key}')
-        previous = target[parts[-1]]
-        value = yaml.safe_load(raw)
-        # YAML 1.1 can parse scientific notation such as 5e-5 as a string.
-        if isinstance(previous, float) and isinstance(value, str):
-            try:
-                value = float(value)
-            except ValueError:
-                pass
-        if previous is not None:
-            valid = (isinstance(value, (int, float)) and not isinstance(value, bool)
-                     if isinstance(previous, float) else type(value) is type(previous))
-            if not valid:
-                raise ValueError(f'{key} must have type {type(previous).__name__}')
-        target[parts[-1]] = value
-    return config
 
 
 def _boolean(value):
@@ -324,6 +298,8 @@ def main(argv=None):
     parser.add_argument('--data-config', default=DEFAULT_DATA_CONFIG, help='Shared train/eval data configuration')
     parser.add_argument('--set', dest='overrides', action='extend', nargs='+', default=[],
                         metavar='KEY=VALUE', help='Override existing training config keys, e.g. training.epochs=100')
+    parser.add_argument('--data-set', dest='data_overrides', action='extend', nargs='+', default=[],
+                        metavar='KEY=VALUE', help='Override shared data keys, e.g. mask_sizes=[32,64]')
     parser.add_argument('--use-transformer', type=_boolean, default=None,
                         help='Override model.use_transformer (true/false); takes precedence over --set')
     parser.add_argument('--use-film', type=_boolean, default=None,
@@ -336,9 +312,10 @@ def main(argv=None):
             if value is not None:
                 config['model'][name] = value
         validate_config(config)
+        data_config = load_data_config(args.data_config, args.data_overrides)
     except (ValueError, TypeError, KeyError, yaml.YAMLError) as error:
         parser.error(str(error))
-    train(config, load_data_config(args.data_config))
+    train(config, data_config)
 
 
 if __name__ == '__main__':

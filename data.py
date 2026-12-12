@@ -1,8 +1,3 @@
-"""Shared, seed-based data configuration, splitting and masks for train/eval.
-
-No manifests are written: each source is sorted and independently shuffled,
-then its three partitions are appended to the corresponding combined sets.
-"""
 import copy
 import json
 import math
@@ -68,14 +63,47 @@ def validate_data_config(config):
         paths.append(path)
 
 
-def load_data_config(path=DEFAULT_DATA_CONFIG):
-    config = read_config(path)
+def apply_overrides(config, overrides):
+    """Input: configuration and dotted KEY=VALUE overrides. Output: an updated deep copy."""
+    config = copy.deepcopy(config)
+    for override in overrides:
+        key, separator, raw = override.partition('=')
+        if not separator or not key or not raw.strip():
+            raise ValueError(f'Expected KEY=VALUE, got {override!r}')
+        parts = key.split('.')
+        target = config
+        for part in parts[:-1]:
+            if not isinstance(target, dict) or part not in target:
+                raise ValueError(f'Unknown configuration key: {key}')
+            target = target[part]
+        if not isinstance(target, dict) or parts[-1] not in target:
+            raise ValueError(f'Unknown configuration key: {key}')
+        previous = target[parts[-1]]
+        try:
+            value = yaml.safe_load(raw)
+        except yaml.YAMLError as error:
+            raise ValueError(f'Invalid value for {key}: {error}') from error
+        if isinstance(previous, float) and isinstance(value, str):
+            try:
+                value = float(value)
+            except ValueError:
+                pass
+        if previous is not None:
+            valid = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                     if isinstance(previous, float) else type(value) is type(previous))
+            if not valid:
+                raise ValueError(f'{key} must have type {type(previous).__name__}')
+        target[parts[-1]] = value
+    return config
+
+
+def load_data_config(path=DEFAULT_DATA_CONFIG, overrides=()):
+    config = apply_overrides(read_config(path), overrides)
     validate_data_config(config)
     return config
 
 
 def data_rules(config):
-    """Only settings affecting model inputs/splits, excluding download metadata."""
     return {'seed': config['seed'], 'image_size': config['image_size'],
             'mask_sizes': list(config['mask_sizes']),
             'datasets': [{'name': name, **{key: source[key] for key in
@@ -84,12 +112,7 @@ def data_rules(config):
 
 
 def prepare_splits(config):
-    """Build in-memory partitions from rules only, never a saved list of names.
-
-    All sources use independent Random(seed) instances. Selecting/reordering
-    another source does not change any existing source's partition. Ratios
-    apply per source: round validation/test counts; training gets the remainder.
-    """
+    """Input: data configuration. Output: per-source seeded train/validation/test paths, counts and settings."""
     validate_data_config(config)
     split = {'train': [], 'validation': [], 'test': [], 'counts': {},
              'specification': copy.deepcopy(config)}
@@ -115,7 +138,7 @@ def prepare_splits(config):
 
 
 def resize_photograph(image, image_size):
-    """EXIF-correct RGB; scale longest side to image_size without stretching/cropping."""
+    """Input: PIL image and target longest side. Output: EXIF-corrected RGB image with aspect ratio preserved."""
     image = ImageOps.exif_transpose(image).convert('RGB')
     scale = image_size / max(image.size)
     width, height = (max(1, round(dimension * scale)) for dimension in image.size)
@@ -123,20 +146,19 @@ def resize_photograph(image, image_size):
 
 
 def pad_to_square(tensor, value=0.0):
-    """Temporary bottom/right batch padding; never rescale image content."""
     height, width = tensor.shape[-2:]
     side = max(height, width)
     return F.pad(tensor, (0, side - width, 0, side - height), value=value)
 
 
 def collate_patches(samples):
-    """Stack variable-aspect inputs; masks remain zero in temporary padding."""
+    """Input: sample dictionaries. Output: a stacked batch with bottom/right padding and unmasked padding pixels."""
     return default_collate([{**sample, 'image': pad_to_square(sample['image']),
                              'mask': pad_to_square(sample['mask'])} for sample in samples])
 
 
 class PatchDataset(Dataset):
-    """RGB resize, random epoch-dependent training masks, fixed val/test masks."""
+    """Input: image paths, resize/mask settings and seed. Output: indexed image/mask samples; training masks vary by epoch."""
     def __init__(self, paths, image_size, mask_sizes, seed, training=False, masks_per_image=1):
         if not isinstance(masks_per_image, int) or isinstance(masks_per_image, bool) or masks_per_image <= 0:
             raise ValueError('masks_per_image must be a positive integer')
@@ -172,7 +194,7 @@ class PatchDataset(Dataset):
 
 
 def build_dataset(config, split_name, *, splits=None, training_seed=None, masks_per_image=1):
-    """Shared train/eval entry point; validation/test ignore training_seed."""
+    """Input: data configuration, split and mask count. Output: a PatchDataset with epoch-dependent training or fixed evaluation masks."""
     if split_name not in ('train', 'validation', 'test'):
         raise ValueError('split_name must be train, validation or test')
     splits = prepare_splits(config) if splits is None else splits
@@ -184,7 +206,7 @@ def build_dataset(config, split_name, *, splits=None, training_seed=None, masks_
 
 
 def fixed_noise_time(batch, seed, device):
-    """Item-seeded CPU noise/time, independent of loader batches and device."""
+    """Input: indexed image batch, seed and device. Output: Gaussian noise [B,3,H,W] and uniform times [B], seeded per index."""
     noises, times = [], []
     for image, index in zip(batch['image'], batch['index'].tolist()):
         generator = torch.Generator().manual_seed(seed + index * 1000033)

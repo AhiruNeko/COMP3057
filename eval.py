@@ -1,8 +1,3 @@
-"""Seeded checkpoint evaluation using config/eval and shared config/data rules.
-
-Usage: python eval.py --config config/eval/default.yaml
-Reports masked-region RGB MSE mean and standard deviation by source and square size.
-"""
 import argparse
 import copy
 import csv
@@ -17,15 +12,15 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from data import (build_dataset, collate_patches, data_rules, fixed_noise_time, load_data_config,
+from data import (apply_overrides, build_dataset, collate_patches, data_rules, fixed_noise_time, load_data_config,
                   prepare_splits, read_config, resolve_path)
 from model import NeighborInterpolationBaseline, UNetFlowMatching, make_masked_image
 from randomness import seed_everything, seed_worker
 from utils import save_image_rows
 
 
-def load_config(path='config/eval/default.yaml'):
-    config = read_config(path)
+def load_config(path='config/eval/default.yaml', overrides=()):
+    config = apply_overrides(read_config(path), overrides)
     validate_config(config)
     return config
 
@@ -62,7 +57,6 @@ def _write_csv(path, rows):
 
 
 def _write_summary(path, report, config, counts, model_config):
-    """Human-readable settings and aggregated results for the evaluated run."""
     options = config['evaluation']
     examples = report['overall']['masked_examples']
     lines = [
@@ -109,6 +103,7 @@ def _write_summary(path, report, config, counts, model_config):
 
 
 def _region_mse(predicted, target, mask):
+    """Input: predictions, targets and binary masks. Output: per-example masked RGB MSE values; rejects changes to observed pixels."""
     observed = ~mask.bool().expand_as(target)
     if not torch.equal(predicted[observed], target[observed]):
         raise RuntimeError('Reconstruction changed observed pixels outside the mask')
@@ -121,7 +116,7 @@ def _region_mse(predicted, target, mask):
 
 
 def _save_patch_comparison(path, target, predicted, *, x, y, size, title, baseline=None):
-    """Original/baseline/model full images above the corresponding enlarged patches."""
+    """Input: output path, image tensors in [0,1] and square coordinates. Output: None; saves full-image and enlarged-patch comparisons."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.patches import Rectangle
@@ -159,7 +154,6 @@ def _save_patch_comparison(path, target, predicted, *, x, y, size, title, baseli
 
 
 def _highlight_panels(panels, x, y, size):
-    """Red outlines for best/worst overview grids; never modify metric inputs."""
     display = torch.stack(panels).detach().cpu().clone()
     color = display.new_tensor([1.0, 0.23, 0.19]).view(1, 3, 1, 1)
     display[:, :, y:y + 1, x:x + size] = color
@@ -171,7 +165,7 @@ def _highlight_panels(panels, x, y, size):
 
 def _summarize(rows, sources, sizes, use_baseline):
     summary = []
-    # Per-source results keep Hong Kong and Open Images performance visible.
+
     for source in ['all', *sources]:
         for size in sizes:
             selected = [row for row in rows if row['mask_size'] == size
@@ -185,7 +179,7 @@ def _summarize(rows, sources, sizes, use_baseline):
 
 
 def _mse_stats(rows, use_baseline):
-    """Population std of per-image patch MSE; never average subgroup stds."""
+    """Input: per-example metric rows and baseline flag. Output: mean MSE and population standard deviation for each enabled method."""
     result = {}
     for prefix in (['model', 'baseline'] if use_baseline else ['model']):
         values = [row[f'{prefix}_mse'] for row in rows]
@@ -196,7 +190,9 @@ def _mse_stats(rows, use_baseline):
 
 @torch.no_grad()
 def evaluate(config):
-    """Evaluate one exact checkpoint; do not train or modify model weights."""
+    """Input: evaluation configuration with checkpoint path. Output: run directory and metric report; saves metrics and comparison images."""
+
+    # Validate configuration and initialize the runtime.
     config = copy.deepcopy(config)
     validate_config(config)
     seed_everything(config['seed'])
@@ -206,17 +202,20 @@ def evaluate(config):
     if device.type == 'cuda' and not torch.cuda.is_available():
         raise RuntimeError('CUDA requested but unavailable')
     checkpoint_path = resolve_path(config['checkpoint'])
-    # The current training format contains only weights and plain metadata.
+
+    # Load the checkpoint and verify shared data rules.
     checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
     settings = load_data_config(config['data_config'])
     evaluation_rules = data_rules(settings)
     training_rules = data_rules(checkpoint['data_config'])
-    # Mask size is an evaluation condition, not part of the photo split or
-    # model architecture. Keep all other input/split safeguards unchanged.
+
+
     evaluation_rules.pop('mask_sizes')
     training_rules.pop('mask_sizes')
     if evaluation_rules != training_rules:
         raise ValueError('Data split/input rules differ from training; only mask_sizes may change')
+
+    # Restore the model and prepare evaluation data.
     model_config = checkpoint['config']['model']
     model = UNetFlowMatching(**model_config).to(device)
     model.load_state_dict(checkpoint['model'], strict=True)
@@ -231,6 +230,8 @@ def evaluate(config):
                         generator=torch.Generator().manual_seed(config['seed']))
     use_baseline = config['baseline']['enabled']
     baseline = NeighborInterpolationBaseline().to(device).eval() if use_baseline else None
+
+    # Create the output directory and logging.
     variant = ('transformer' if model_config['use_transformer'] else 'basic') + ('_film' if model_config['use_film'] else '')
     stamp = datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d_%H%M%S_%f')
     run_dir = resolve_path(config['output']['root']) / variant / stamp
@@ -245,6 +246,8 @@ def evaluate(config):
     for handler in handlers:
         handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
         logger.addHandler(handler)
+
+    # Prepare metric collection and visualization selection.
     rows, examples = [], {size: {'best': [], 'worst': []} for size in settings['mask_sizes']}
     requested_examples = config['output']['reconstruction_examples']
     comparison_indices = set(random.Random(config['seed']).sample(
@@ -253,7 +256,7 @@ def evaluate(config):
     if comparison_indices:
         (run_dir / 'patch_comparisons').mkdir()
     source_names = list(settings['datasets'])
-    # Original-photo indices follow source concatenation in prepare_splits.
+
     source_limits, end = [], 0
     for name in source_names:
         end += split['counts'][name][options['split']]
@@ -266,6 +269,8 @@ def evaluate(config):
         if requested_examples > len(dataset):
             logger.warning('Requested %d patch comparisons; only %d masked examples available',
                            requested_examples, len(dataset))
+
+        # Reconstruct batches and compute masked-region MSE.
         for batch in tqdm(loader, desc='Evaluation', disable=not config['output']['progress']):
             images, masks = batch['image'].to(device), batch['mask'].to(device)
             noise_seed = config['seed'] + (60000 if options['split'] == 'test' else 50000)
@@ -277,13 +282,14 @@ def evaluate(config):
             model_mse = _region_mse(predicted, model_images, masks)
             filled = model_images.clone() if baseline is not None else None
             if filled is not None:
-                # Padding must never become a neighbouring-pixel source.
+
                 for i in range(len(images)):
                     height, width = int(batch['height'][i]), int(batch['width'][i])
                     filled[i:i + 1, :, :height, :width] = baseline(
                         masked[i:i + 1, :, :height, :width], masks[i:i + 1, :, :height, :width])
                 baseline_mse = _region_mse(filled, model_images, masks)
-            # Convert only the visualization copies back to display RGB.
+
+            # Collect per-example results and comparison images.
             predicted_display = torch.where(masks.bool(), model.denormalize_image(predicted), images)
             filled_display = torch.where(masks.bool(), model.denormalize_image(filled), images) if filled is not None else None
             for i, index in enumerate(batch['index'].tolist()):
@@ -317,6 +323,8 @@ def evaluate(config):
                         candidates.append(example)
                         candidates.sort(key=lambda item: (item[0], item[1]), reverse=label == 'worst')
                         del candidates[config['output']['examples_per_size']:]
+
+        # Aggregate metrics and save reports and example grids.
         summary = _summarize(rows, source_names, settings['mask_sizes'], use_baseline)
         report = {'checkpoint': str(checkpoint_path), 'checkpoint_epoch': checkpoint['epoch'],
                   'split': options['split'], 'seed': config['seed'], 'device': str(device),
@@ -350,17 +358,25 @@ def evaluate(config):
         logger.info('Results: %s', run_dir)
         logger.info('Saved %d ground-truth/predicted patch comparison images', len(comparisons))
         return {'run_dir': str(run_dir), **report}
+
+    # Close logging resources.
     finally:
         for handler in handlers:
             logger.removeHandler(handler)
             handler.close()
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default='config/eval/default.yaml', help='Evaluation YAML/JSON configuration')
-    args = parser.parse_args()
-    evaluate(load_config(args.config))
+    parser.add_argument('--set', dest='overrides', action='extend', nargs='+', default=[],
+                        metavar='KEY=VALUE', help='Override existing config keys, e.g. checkpoint=path/to/model.pt')
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config, args.overrides)
+    except (ValueError, TypeError, KeyError) as error:
+        parser.error(str(error))
+    evaluate(config)
 
 
 if __name__ == '__main__':

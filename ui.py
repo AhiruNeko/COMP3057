@@ -1,8 +1,3 @@
-"""English Gradio demo with UI settings and shared config/data rules.
-
-Run from the project root: bash scripts/ui.sh
-No training/evaluation configuration files are imported or modified.
-"""
 import argparse
 import copy
 from datetime import datetime
@@ -23,7 +18,7 @@ import torch
 import yaml
 from torchvision.transforms import functional as TF
 
-from data import load_data_config, pad_to_square, prepare_splits, read_config, resize_photograph, resolve_path
+from data import apply_overrides, load_data_config, pad_to_square, prepare_splits, read_config, resize_photograph, resolve_path
 from model import NeighborInterpolationBaseline, UNetFlowMatching, make_masked_image, square_mask
 from randomness import seed_everything
 
@@ -31,7 +26,7 @@ UI_OUTPUT_ROOT = resolve_path('outputs/ui')
 
 
 def save_settings(path, config, side, method, x, y, size, steps, seed, random_seed):
-    """Update only editable UI defaults; preserve other on-disk settings."""
+    """Input: config path, runtime settings and editable control values. Output: status message; saves only editable UI defaults."""
     size = integer(size, 'Mask size', 1, side - 1)
     x = min(integer(x, 'Mask X', 0, side - 1), side - size)
     y = min(integer(y, 'Mask Y', 0, side - 1), side - size)
@@ -63,7 +58,7 @@ def save_settings(path, config, side, method, x, y, size, steps, seed, random_se
 
 
 def clear_ui_outputs(output_root):
-    """Empty only the explicitly authorized outputs/ui directory at startup."""
+    """Input: outputs/ui path. Output: None; removes prior UI outputs only within that directory."""
     root = Path(output_root)
     if root.is_symlink() or root.resolve() != UI_OUTPUT_ROOT.resolve():
         raise ValueError('UI output root must be the project outputs/ui directory, not a symlink.')
@@ -91,8 +86,8 @@ def integer(value, name, minimum=0, maximum=None):
     return number
 
 
-def load_config(path='config/ui/default.yaml'):
-    config = read_config(path)
+def load_config(path='config/ui/default.yaml', overrides=()):
+    config = apply_overrides(read_config(path), overrides)
     shared_data = load_data_config(config['data_config'])
     side = shared_data['image_size']
     mask = config['mask']
@@ -121,7 +116,7 @@ def load_config(path='config/ui/default.yaml'):
 
 
 class ReconstructionDemo:
-    """Shared inference backend; Gradio state keeps each user's input separate."""
+    """Input: UI configuration. Output: an inference backend exposing test images, reconstructions and cached sampling states."""
     def __init__(self, config):
         self.config = copy.deepcopy(config)
         self.data = load_data_config(config['data_config'])
@@ -193,7 +188,7 @@ class ReconstructionDemo:
         return image.resize(dimensions, Image.Resampling.NEAREST)
 
     def trajectory_preview(self, step, trajectory):
-        """Display one cached sampling state; never run the model again."""
+        """Input: sampling step and cached trajectory metadata. Output: full-image preview and step caption without rerunning inference."""
         if not trajectory:
             return None, 'No Flow Matching trajectory. Run a neural reconstruction first.'
         step = integer(step, 'Trajectory step', 0, trajectory['steps'])
@@ -234,7 +229,7 @@ class ReconstructionDemo:
                 raise ValueError('UI image_size differs from the checkpoint working resolution.')
             model = UNetFlowMatching(**model_config)
             model.load_state_dict(checkpoint['model'], strict=True)
-            self._model = None  # keep at most one neural method resident on the GPU
+            self._model = None
             self._model = model.to(self.device).eval()
             self._model_key = (key, str(path))
             self._checkpoint_data = checkpoint['data_config']
@@ -256,6 +251,7 @@ class ReconstructionDemo:
 
     @torch.no_grad()
     def reconstruct(self, image, source, key, x, y, size, steps, seed, random_seed=False):
+        """Input: photograph, source metadata, method, square mask, steps and seed settings. Output: reconstruction, patches, trajectory and saved-request metadata."""
         if image is None:
             raise ValueError('Upload a photograph or load a dataset test image first.')
         if max(image.size) != self.side:
@@ -272,7 +268,7 @@ class ReconstructionDemo:
         trajectory = []
 
         def capture(step, state):
-            # Cache every actual step, but only the patch, keeping memory/storage bounded.
+
             patch = model.denormalize_image(state[0, :, y:y + size, x:x + size])
             pixels = patch.cpu().permute(1, 2, 0).numpy()
             trajectory.append((step, np.rint(np.clip(pixels, 0, 1) * 255).astype(np.uint8)))
@@ -287,7 +283,7 @@ class ReconstructionDemo:
             else:
                 model = self._load_model(key)
                 self._check_held_out(source)
-                # Match training batch padding, then discard it before display/metrics.
+
                 padded_tensor = pad_to_square(model_tensor, value=-1.0)
                 padded_mask = pad_to_square(mask)
                 noise = torch.randn(padded_tensor.shape, generator=torch.Generator().manual_seed(seed)).to(self.device)
@@ -301,7 +297,7 @@ class ReconstructionDemo:
             pixels = ((prediction[0] + 1) / 2).cpu().permute(1, 2, 0).numpy()
         original = np.array(image, dtype=np.uint8, copy=True)
         reconstructed = original.copy()
-        # Composite only the hole after quantization, preserving all observed RGB bytes.
+
         reconstructed[y:y + size, x:x + size] = np.rint(np.clip(pixels[y:y + size, x:x + size], 0, 1) * 255).astype(np.uint8)
         visible = original.copy()
         visible[y:y + size, x:x + size] = self.config['mask']['display_color']
@@ -342,6 +338,7 @@ class ReconstructionDemo:
 
 
 def build_app(config, config_path=None):
+    """Input: UI configuration and optional persistence path. Output: Gradio app and reconstruction backend."""
     backend = ReconstructionDemo(config)
     initial = config['mask']
     datasets = list(backend.data['datasets'])
@@ -517,11 +514,16 @@ def build_app(config, config_path=None):
     return app, backend
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default='config/ui/default.yaml', help='Independent UI YAML/JSON configuration')
-    args = parser.parse_args()
-    config = load_config(args.config)
+    parser.add_argument('--set', dest='overrides', action='extend', nargs='+', default=[],
+                        metavar='KEY=VALUE', help='Override existing config keys, including methods.*.checkpoint')
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config, args.overrides)
+    except (ValueError, TypeError, KeyError) as error:
+        parser.error(str(error))
     app, _ = build_app(config, args.config)
     output_root = resolve_path(config['output']['root'])
     clear_ui_outputs(output_root)

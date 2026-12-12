@@ -9,6 +9,7 @@ __all__ = ["TransformerContextEncoder", "FiLMConditioning"]
 
 class TransformerContextEncoder(nn.Module):
 
+    """Input: CNN features [B,in_channels,H,W]. Output: pooled Transformer context [B,context_dim]."""
     def __init__(
         self,
         in_channels: int = 128,
@@ -58,6 +59,7 @@ class TransformerContextEncoder(nn.Module):
         self.output_projection = nn.Linear(embed_dim, context_dim)
 
     def forward_features(self, features: Tensor) -> Tensor:
+        """Input: CNN features [B,in_channels,H,W]. Output: position-aware Transformer features [B,embed_dim,H,W]."""
         if features.ndim != 4:
             raise ValueError("features must have shape [B, in_channels, H, W]")
         if features.shape[1] != self.in_channels:
@@ -84,6 +86,7 @@ class TransformerContextEncoder(nn.Module):
 
 class FiLMConditioning(nn.Module):
 
+    """Input: hidden features [B,C,H,W] and context [B,context_dim]. Output: modulated features of the same shape, (1 + gamma) * hidden + beta."""
     def __init__(
         self,
         context_dim: int = 128,

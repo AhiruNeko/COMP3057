@@ -1,0 +1,20 @@
+checkpoints:
+  basic: null
+  transformer: null
+  film: null
+  transformer_film: null
+data_config: config/data/default.yaml
+seed: 42
+device: auto
+cpu_threads: 4
+
+evaluation:
+  masks_per_image: 4  # Total per image; sizes cycle
+  split: test
+  batch_size: 8  # Use 1 for single-image latency
+  num_workers: 0
+  sampling_steps: 16
+
+output:
+  root: outputs/eval_cost
+  progress: true
